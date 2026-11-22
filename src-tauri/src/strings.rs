@@ -3,9 +3,13 @@
 use std::fmt::Display;
 
 // Menu
+#[cfg(target_os = "macos")]
 pub const MENU_ABOUT: &str = "About";
+#[cfg(target_os = "macos")]
 pub const MENU_SETTINGS: &str = "Settings";
+#[cfg(target_os = "macos")]
 pub const MENU_HIDE: &str = "Hide";
+#[cfg(target_os = "macos")]
 pub const MENU_QUIT: &str = "Quit";
 
 // Resource tables
