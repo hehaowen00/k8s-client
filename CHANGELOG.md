@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1 — 2026-12-02
+
+### Added
+- The MCP `get_logs` tool takes a time window (`since`, `until`), regex search (`grep`, `ignoreCase`, `context`) and `timestamps`.
+- Settings → MCP Server → Max Log Lines sets how many lines `get_logs` reads per container (default 2000).
+
+### Fixed
+- Logs containing invalid UTF-8 show the bad bytes as � instead of failing to load.
+
 ## 0.2.0 — 2026-11-22
 
 ### Added
