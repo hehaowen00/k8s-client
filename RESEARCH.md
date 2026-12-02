@@ -90,3 +90,21 @@ See `OPTIMISATIONS.md`.
 
 - SelfSubjectAccessReview results are cached for 10 minutes per (cluster, resource, namespace), covering every
   action at once. Reconnecting a cluster clears its cached permissions.
+
+## MCP log queries
+
+The pod log API (`PodLogOptions`) takes `tailLines`, `sinceSeconds`/`sinceTime`, `limitBytes`,
+`timestamps` and `previous`. It has no end time and no search, and the kubelet only serves the current
+(and previous) container log file.
+
+- **Window start** maps to `sinceTime`, computed once per call so every pod of a deployment shares it.
+- **Without an end time**, `tailLines` is sent with `sinceTime`, so the server returns only the newest
+  lines of the window and nothing extra crosses the network.
+- **With an end time** the API can't tail backwards from it, so the stream is read forward from the start
+  with `timestamps=true`. Reading stops at the first line past the end, or at the line limit, and the
+  connection is dropped. The newest `tailLines` lines are kept in a ring buffer.
+- **Search** is a regex applied while lines are read (`src-tauri/src/log_query.rs`). Context lines come
+  from the kept window, like `grep -C`.
+- **Line limit:** `mcpMaxLogLines` (default 2000, up to 100000) caps the lines read per container per
+  call, whatever the window or search. This keeps a broad query from pulling a whole log through the
+  API server.

@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use futures::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt as _, SinkExt, Stream, StreamExt};
+use futures::{AsyncBufRead, AsyncBufReadExt, SinkExt, Stream, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, AttachParams, LogParams, TerminalSize};
 use serde::Serialize;
@@ -46,14 +46,6 @@ where
             }
         },
     ))
-}
-
-/// Fetch a pod's logs in one go, tolerating invalid UTF-8.
-pub async fn read_logs(api: &Api<Pod>, pod: &str, lp: &LogParams) -> Result<String> {
-    let mut reader = Box::pin(api.log_stream(pod, lp).await.map_err(kerr)?);
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).await.map_err(err)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Write text to a path the user picked in a save dialog.

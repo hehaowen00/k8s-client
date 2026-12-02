@@ -727,6 +727,17 @@ function McpSection({ settings, set }: { settings: Settings; set: (p: Partial<Se
           }}
         />
       </Field>
+      <Field label={S.settings.maxLogLines} hint={S.settings.maxLogLinesHint}>
+        <CommitInput
+          className="narrow-input"
+          value={String(settings.mcpMaxLogLines)}
+          onCommit={(v) => {
+            const n = Number(v);
+            if (Number.isInteger(n) && n >= 1 && n <= 100000) set({ mcpMaxLogLines: n });
+            else toast(S.settings.badMaxLogLines, "bad");
+          }}
+        />
+      </Field>
       <Field label={S.settings.tools} hint={S.settings.toolsHint}>
         {MCP_TOOLS.map((t) => (
           <Checkbox

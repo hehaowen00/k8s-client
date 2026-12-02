@@ -77,6 +77,8 @@ pub struct Settings {
     pub mcp_token: Option<String>,
     /// MCP tool names turned off in Settings; hidden from clients and refused.
     pub mcp_disabled_tools: Vec<String>,
+    /// Most lines get_logs reads from one container per call.
+    pub mcp_max_log_lines: u32,
 }
 
 impl Default for Settings {
@@ -98,6 +100,7 @@ impl Default for Settings {
             mcp_port: 7420,
             mcp_token: None,
             mcp_disabled_tools: vec![],
+            mcp_max_log_lines: 2000,
         }
     }
 }

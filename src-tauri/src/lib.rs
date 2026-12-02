@@ -3,6 +3,7 @@ mod helm;
 mod kube_ops;
 mod kubeconfigs;
 mod kubectl;
+mod log_query;
 mod mcp;
 mod metrics;
 mod multi_logs;

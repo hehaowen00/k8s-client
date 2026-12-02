@@ -13,7 +13,9 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{Event, Pod};
+use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, ListParams, LogParams};
+use regex::RegexBuilder;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -21,6 +23,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::kube_ops::{self, ResourceInfo};
+use crate::log_query::{self, LogQuery, LogResult};
 use crate::settings::McpAccess;
 use crate::state::{err, kerr, AppState, Result};
 use crate::strings;
@@ -236,7 +239,8 @@ async fn rpc(
         "ping" => Ok(json!({})),
         "tools/list" => {
             let off = disabled_tools(app);
-            let mut list = tools();
+            let max_lines = max_log_lines(app);
+            let mut list = tools(max_lines);
             if let Some(a) = list.as_array_mut() {
                 a.retain(|t| !off.iter().any(|n| t["name"] == n.as_str()));
             }
@@ -321,20 +325,28 @@ fn describe(tool: &str, a: &Value) -> String {
         ),
         "get_resource" => format!("{}/{}{}", s("resource"), s("name"), ns("namespace")),
         "get_deployment" => format!("deployments.apps/{}{}", s("name"), ns("namespace")),
-        "get_logs" => format!(
-            "{}{}{}",
-            if s("deployment").is_empty() {
-                format!("pod/{}", s("pod"))
-            } else {
-                format!("deployment/{}", s("deployment"))
-            },
-            if s("container").is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", s("container"))
-            },
-            ns("namespace")
-        ),
+        "get_logs" => {
+            let mut t = format!(
+                "{}{}{}",
+                if s("deployment").is_empty() {
+                    format!("pod/{}", s("pod"))
+                } else {
+                    format!("deployment/{}", s("deployment"))
+                },
+                if s("container").is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", s("container"))
+                },
+                ns("namespace")
+            );
+            for k in ["since", "until", "grep"] {
+                if !s(k).is_empty() {
+                    t.push_str(&format!(" {k}={}", s(k)));
+                }
+            }
+            t
+        }
         "list_events" => format!(
             "events{}{}",
             if s("name").is_empty() {
@@ -348,7 +360,7 @@ fn describe(tool: &str, a: &Value) -> String {
     }
 }
 
-fn tools() -> Value {
+fn tools(max_lines: usize) -> Value {
     let cluster = json!({"type": "string", "description": "Cluster id from list_clusters"});
     let ns =
         json!({"type": "string", "description": "Namespace; omit for every allowed namespace"});
@@ -388,12 +400,18 @@ fn tools() -> Value {
         },
         {
             "name": "get_logs",
-            "description": "Recent log lines of a pod, or of every pod of a deployment (each line prefixed with its pod). Give pod or deployment. Only where the cluster allows logs.",
+            "description": format!("Log lines of a pod, or of every pod of a deployment (each line prefixed with its pod). Give pod or deployment. Reads the most recent tailLines lines of the since..until window, then keeps those matching grep. At most {max_lines} lines are read per pod. Only where the cluster allows logs."),
             "inputSchema": {"type": "object", "required": ["cluster", "namespace"], "properties": {
                 "cluster": cluster, "namespace": {"type": "string"}, "pod": {"type": "string"},
                 "deployment": {"type": "string", "description": format!("Deployment name; logs of up to {MAX_LOG_PODS} of its pods")},
                 "container": {"type": "string", "description": "Defaults to the pod's default container"},
-                "tailLines": {"type": "integer", "description": "Default 200 (per pod), max 2000"},
+                "tailLines": {"type": "integer", "description": format!("Most recent lines of the window to read, per pod. Default 200 ({max_lines} with grep), max {max_lines}")},
+                "since": {"type": "string", "description": "Start of the window: a duration ago (30s, 15m, 2h, 1d) or an RFC 3339 time"},
+                "until": {"type": "string", "description": "End of the window, same formats as since. Reads forward from since, so keep the window short"},
+                "grep": {"type": "string", "description": "Regular expression (Rust regex syntax); only matching lines are returned"},
+                "ignoreCase": {"type": "boolean"},
+                "context": {"type": "integer", "description": "Lines shown around each grep match, max 20"},
+                "timestamps": {"type": "boolean", "description": "Prefix each line with its RFC 3339 time"},
                 "previous": {"type": "boolean", "description": "Logs of the previous (crashed) container"},
             }},
             "annotations": {"readOnlyHint": true},
@@ -537,6 +555,49 @@ fn deployment_selector(d: &Deployment) -> std::result::Result<String, Fail> {
         return Err(Fail::Error("deployment has no pod selector".into()));
     }
     Ok(parts.join(","))
+}
+
+fn max_log_lines(app: &AppHandle) -> usize {
+    let s = app.state::<AppState>();
+    let n = s.settings.lock().unwrap().mcp_max_log_lines;
+    n.clamp(1, 100_000) as usize
+}
+
+async fn query_logs(
+    pods: &Api<Pod>,
+    name: &str,
+    lp: &LogParams,
+    q: &LogQuery,
+) -> Result<LogResult> {
+    let reader = pods.log_stream(name, lp).await.map_err(kerr)?;
+    log_query::run(crate::streams::lossy_lines(reader), q)
+        .await
+        .map_err(err)
+}
+
+fn render_logs(r: &LogResult, prefix: &str, out: &mut String) {
+    for l in &r.lines {
+        out.push_str(&format!("{prefix}{l}\n"));
+    }
+    if r.matched == Some(0) {
+        out.push_str(&format!(
+            "{prefix}<no lines matched in {} line(s) read>\n",
+            r.fetched
+        ));
+    }
+    if let Some(at) = &r.capped_at {
+        out.push_str(&format!(
+            "{prefix}<stopped at the {} line limit (last line read at {at}) before reaching until; move since later to see the rest>\n",
+            r.fetched
+        ));
+    }
+}
+
+fn log_detail(r: &LogResult) -> String {
+    match r.matched {
+        Some(m) => format!("{m} match(es) in {} line(s)", r.fetched),
+        None => format!("{} line(s)", r.lines.len()),
+    }
 }
 
 fn default_container(p: &Pod) -> Option<String> {
@@ -700,17 +761,56 @@ async fn call_tool(app: &AppHandle, name: &str, a: &Value) -> ToolResult {
             let ns = need(a, "namespace")?;
             check_ns(&acc, ns)?;
             let client = state.client(cluster).await?;
+            let max_lines = max_log_lines(app);
+            let now = Timestamp::now();
+            let time = |k| arg(a, k).map(|v| log_query::parse_time(v, now)).transpose();
+            let since = time("since")?;
+            let until = time("until")?;
+            if let (Some(s), Some(u)) = (since, until) {
+                if s >= u {
+                    return Err(Fail::Error("since must be before until".into()));
+                }
+            }
+            let pattern = arg(a, "grep")
+                .map(|g| {
+                    RegexBuilder::new(g)
+                        .case_insensitive(a["ignoreCase"].as_bool().unwrap_or(false))
+                        .size_limit(1 << 20)
+                        .build()
+                        .map_err(|e| Fail::Error(format!("invalid grep: {e}")))
+                })
+                .transpose()?;
+            let tail = a["tailLines"]
+                .as_i64()
+                .unwrap_or(if pattern.is_some() {
+                    max_lines as i64
+                } else {
+                    200
+                })
+                .clamp(1, max_lines as i64) as usize;
+            let q = LogQuery {
+                until,
+                pattern,
+                context: a["context"].as_u64().unwrap_or(0).min(20) as usize,
+                tail,
+                max_fetch: max_lines,
+                timestamps: a["timestamps"].as_bool().unwrap_or(false),
+            };
             let lp = LogParams {
                 container: arg(a, "container").map(String::from),
-                tail_lines: Some(a["tailLines"].as_i64().unwrap_or(200).clamp(1, 2000)),
                 previous: a["previous"].as_bool().unwrap_or(false),
+                since_time: since,
+                // The API can only tail from the end, so with an end time read forward instead.
+                tail_lines: until.is_none().then_some(tail as i64),
+                timestamps: q.timestamps || until.is_some(),
                 ..Default::default()
             };
             let pods: Api<Pod> = Api::namespaced(client.clone(), ns);
             let Some(dep) = arg(a, "deployment") else {
-                let text = crate::streams::read_logs(&pods, need_segment(a, "pod")?, &lp).await?;
-                let detail = format!("{} line(s)", text.lines().count());
-                return Ok((text, detail));
+                let r = query_logs(&pods, need_segment(a, "pod")?, &lp, &q).await?;
+                let mut out = String::new();
+                render_logs(&r, "", &mut out);
+                return Ok((out, log_detail(&r)));
             };
             check_segment("deployment", dep)?;
             let d = Api::<Deployment>::namespaced(client, ns)
@@ -734,16 +834,20 @@ async fn call_tool(app: &AppHandle, name: &str, a: &Value) -> ToolResult {
                     container: lp.container.clone().or_else(|| default_container(p)),
                     ..lp.clone()
                 };
-                let pods = &pods;
-                async move { (crate::streams::read_logs(pods, &name, &lp).await, name) }
+                let (pods, q) = (&pods, &q);
+                async move { (query_logs(pods, &name, &lp, q).await, name) }
             });
             let mut out = String::new();
+            let (mut lines, mut matched) = (0, 0);
             for (res, name) in futures::future::join_all(reads).await {
+                let prefix = format!("[{name}] ");
                 match res {
-                    Ok(text) => text
-                        .lines()
-                        .for_each(|l| out.push_str(&format!("[{name}] {l}\n"))),
-                    Err(e) => out.push_str(&format!("[{name}] <could not read logs: {e}>\n")),
+                    Ok(r) => {
+                        lines += r.lines.len();
+                        matched += r.matched.unwrap_or(0);
+                        render_logs(&r, &prefix, &mut out);
+                    }
+                    Err(e) => out.push_str(&format!("{prefix}<could not read logs: {e}>\n")),
                 }
             }
             if total > MAX_LOG_PODS {
@@ -752,7 +856,13 @@ async fn call_tool(app: &AppHandle, name: &str, a: &Value) -> ToolResult {
                     total - MAX_LOG_PODS
                 ));
             }
-            Ok((out, format!("{} pod(s)", total.min(MAX_LOG_PODS))))
+            let shown = total.min(MAX_LOG_PODS);
+            let detail = if q.pattern.is_some() {
+                format!("{matched} match(es) from {shown} pod(s)")
+            } else {
+                format!("{lines} line(s) from {shown} pod(s)")
+            };
+            Ok((out, detail))
         }
         "get_deployment" => {
             let cluster = need(a, "cluster")?;
