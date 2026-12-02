@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use futures::{AsyncBufReadExt, StreamExt};
+use futures::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, LogParams};
@@ -305,7 +305,7 @@ fn spawn_stream(
             r = api.log_stream(&key.0, &lp) => r,
         };
         if let Ok(reader) = reader {
-            let mut lines = reader.lines();
+            let mut lines = crate::streams::lossy_lines(reader);
             loop {
                 tokio::select! {
                     _ = token.cancelled() => return,

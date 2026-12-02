@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use futures::{AsyncBufReadExt, SinkExt, StreamExt};
+use futures::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt as _, SinkExt, Stream, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, AttachParams, LogParams, TerminalSize};
 use serde::Serialize;
@@ -19,6 +19,41 @@ pub enum LogEvent {
     Lines { lines: Vec<String> },
     End,
     Error { message: String },
+}
+
+/// Like `AsyncBufReadExt::lines`, but invalid UTF-8 becomes U+FFFD instead of an error.
+pub fn lossy_lines<R>(reader: R) -> impl Stream<Item = std::io::Result<String>> + Unpin
+where
+    R: AsyncBufRead,
+{
+    Box::pin(futures::stream::unfold(
+        (Box::pin(reader), Vec::new()),
+        |(mut r, mut buf)| async move {
+            buf.clear();
+            match r.read_until(b'\n', &mut buf).await {
+                Ok(0) => None,
+                Ok(_) => {
+                    if buf.last() == Some(&b'\n') {
+                        buf.pop();
+                        if buf.last() == Some(&b'\r') {
+                            buf.pop();
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    Some((Ok(line), (r, buf)))
+                }
+                Err(e) => Some((Err(e), (r, buf))),
+            }
+        },
+    ))
+}
+
+/// Fetch a pod's logs in one go, tolerating invalid UTF-8.
+pub async fn read_logs(api: &Api<Pod>, pod: &str, lp: &LogParams) -> Result<String> {
+    let mut reader = Box::pin(api.log_stream(pod, lp).await.map_err(kerr)?);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.map_err(err)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Write text to a path the user picked in a save dialog.
@@ -66,7 +101,7 @@ pub async fn stream_logs(
                 return;
             }
         };
-        let mut lines = reader.lines();
+        let mut lines = lossy_lines(reader);
         let mut buf: Vec<String> = Vec::new();
         let mut tick = tokio::time::interval(Duration::from_millis(80));
         loop {
@@ -480,4 +515,16 @@ fn dirs_home() -> Option<String> {
     std::env::var("HOME")
         .ok()
         .or_else(|| std::env::var("USERPROFILE").ok())
+}
+
+#[cfg(test)]
+mod lossy_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_utf8_is_replaced_not_fatal() {
+        let input: &[u8] = b"ok\r\nbad \xff byte\nlast";
+        let lines: Vec<String> = lossy_lines(input).map(|l| l.unwrap()).collect().await;
+        assert_eq!(lines, ["ok", "bad \u{FFFD} byte", "last"]);
+    }
 }

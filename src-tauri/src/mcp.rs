@@ -708,10 +708,7 @@ async fn call_tool(app: &AppHandle, name: &str, a: &Value) -> ToolResult {
             };
             let pods: Api<Pod> = Api::namespaced(client.clone(), ns);
             let Some(dep) = arg(a, "deployment") else {
-                let text = pods
-                    .logs(need_segment(a, "pod")?, &lp)
-                    .await
-                    .map_err(kerr)?;
+                let text = crate::streams::read_logs(&pods, need_segment(a, "pod")?, &lp).await?;
                 let detail = format!("{} line(s)", text.lines().count());
                 return Ok((text, detail));
             };
@@ -738,7 +735,7 @@ async fn call_tool(app: &AppHandle, name: &str, a: &Value) -> ToolResult {
                     ..lp.clone()
                 };
                 let pods = &pods;
-                async move { (pods.logs(&name, &lp).await, name) }
+                async move { (crate::streams::read_logs(pods, &name, &lp).await, name) }
             });
             let mut out = String::new();
             for (res, name) in futures::future::join_all(reads).await {
@@ -746,9 +743,7 @@ async fn call_tool(app: &AppHandle, name: &str, a: &Value) -> ToolResult {
                     Ok(text) => text
                         .lines()
                         .for_each(|l| out.push_str(&format!("[{name}] {l}\n"))),
-                    Err(e) => {
-                        out.push_str(&format!("[{name}] <could not read logs: {}>\n", kerr(e)))
-                    }
+                    Err(e) => out.push_str(&format!("[{name}] <could not read logs: {e}>\n")),
                 }
             }
             if total > MAX_LOG_PODS {
